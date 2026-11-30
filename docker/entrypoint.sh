@@ -38,8 +38,9 @@ Usage:
   entrypoint.sh selftest                      # check the image
 
 Options:
-  --case FILE        intra-oral scan in PLY format; a directory is processed in
-                     batch mode (every *.ply inside is segmented)
+  --case FILE        intra-oral scan in PLY or STL format; a directory is
+                     processed in batch mode (every *.ply / *.stl inside is
+                     segmented; STL is converted to PLY on the fly)
   --save_path FILE   where the coloured segmentation mask is written
                      (a directory in batch mode)
   --backend cuda|cpu pointops backend (default: cuda)
@@ -118,9 +119,9 @@ if [[ -d "$CASE_FILE" ]]; then
     SAVE_FILE="${SAVE_FILE%/}"
     [[ "$SAVE_FILE" == *.ply ]] && SAVE_FILE="$(dirname "$SAVE_FILE")"
     mkdir -p "$SAVE_FILE"
-    mapfile -t CASES < <(find "$CASE_FILE" -type f -name '*.ply' | sort)
+    mapfile -t CASES < <(find "$CASE_FILE" -type f \( -iname '*.ply' -o -iname '*.stl' \) | sort)
     if [[ ${#CASES[@]} -eq 0 ]]; then
-        echo "[entrypoint] ERROR: no .ply files found in $CASE_FILE" >&2
+        echo "[entrypoint] ERROR: no .ply or .stl files found in $CASE_FILE" >&2
         exit 1
     fi
     echo "[entrypoint] batch mode: ${#CASES[@]} scan(s) in $CASE_FILE -> $SAVE_FILE"
@@ -150,18 +151,46 @@ predict_one() {
         ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
 }
 
-if [[ $BATCH -eq 1 ]]; then
+# STL inputs are converted to a temp PLY first (see scripts/stl_to_ply.py).
+# The mask itself is always written as PLY because the segmentation is stored
+# as vertex colours, which STL cannot represent.
+tmp_files=()
+cleanup() { [[ ${#tmp_files[@]} -gt 0 ]] && rm -f "${tmp_files[@]}"; }
+trap cleanup EXIT
+
+to_ply() {
+    local in_file="$1"
+    if [[ "${in_file##*.}" =~ ^([Ss][Tt][Ll])$ ]]; then
+        local tmp
+        tmp="$(mktemp --suffix=.ply /tmp/crosstooth_XXXXXX)"
+        tmp_files+=("$tmp")
+        python /opt/crosstooth/scripts/stl_to_ply.py "$in_file" "$tmp" >&2
+        echo "$tmp"
+    else
+        echo "$in_file"
+    fi
+}
+
+if [[ "$BATCH" -eq 1 ]]; then
     for case_file in "${CASES[@]}"; do
-        base="$(basename "${case_file%.ply}")"
+        base="$(basename "$case_file")"; base="${base%.*}"
         out="${SAVE_FILE}/${base}_mask.ply"
         if [[ -s "$out" ]]; then
             echo "[entrypoint] skip (exists): $out"
             continue
         fi
         echo "[entrypoint] -> $(basename "$case_file")"
-        predict_one "$case_file" "$out" || echo "[entrypoint] FAILED on $case_file" >&2
+        ply_file="$(to_ply "$case_file")"
+        predict_one "$ply_file" "$out" || echo "[entrypoint] FAILED on $case_file" >&2
     done
 else
+    # single-file mode: transparent STL conversion; the mask is always PLY
+    if [[ "${CASE_FILE##*.}" =~ ^([Ss][Tt][Ll])$ && "$SAVE_FILE" == *.stl ]]; then
+        echo "[entrypoint] note: STL cannot store vertex colours, mask saved as .ply" >&2
+        SAVE_FILE="${SAVE_FILE%.stl}.ply"
+    fi
+    mkdir -p "$(dirname "$SAVE_FILE")"
+    CASE_FILE="$(to_ply "$CASE_FILE")"
     predict_one "$CASE_FILE" "$SAVE_FILE"
 fi
 

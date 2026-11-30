@@ -23,3 +23,7 @@ vtk==9.2.6
 
 # Optional: lets the job push the produced mask to a Hub dataset repo
 huggingface_hub==0.25.2
+
+# STL -> PLY conversion of input scans (scripts/stl_to_ply.py)
+# pinned to the last 4.x line that still ships cp38 wheels
+trimesh==4.4.9
