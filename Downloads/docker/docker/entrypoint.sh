@@ -156,12 +156,13 @@ predict_one() {
 # as vertex colours, which STL cannot represent.
 tmp_files=()
 cleanup() {
-    # Capture the exit code of the script before doing anything
+    # Захватываем оригинальный код выхода скрипта
     local exit_code=$?
+    # Удаляем временные файлы, только если они есть, чтобы избежать ошибки "rm -f" с пустым массивом
     if [[ ${#tmp_files[@]} -gt 0 ]]; then
         rm -f "${tmp_files[@]}" || true
     fi
-    # Exit with the originally captured exit code
+    # Возвращаем оригинальный код выхода
     exit $exit_code
 }
 trap cleanup EXIT
