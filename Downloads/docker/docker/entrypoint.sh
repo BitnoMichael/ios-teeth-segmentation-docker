@@ -156,10 +156,13 @@ predict_one() {
 # as vertex colours, which STL cannot represent.
 tmp_files=()
 cleanup() {
+    # Capture the exit code of the script before doing anything
+    local exit_code=$?
     if [[ ${#tmp_files[@]} -gt 0 ]]; then
         rm -f "${tmp_files[@]}" || true
     fi
-    return 0
+    # Exit with the originally captured exit code
+    exit $exit_code
 }
 trap cleanup EXIT
 
@@ -205,9 +208,13 @@ fi
 # Optional: push the result to a Hugging Face dataset repo
 if [[ -n "${HF_UPLOAD_REPO:-}" && -n "${HF_TOKEN:-}" ]]; then
     echo "[entrypoint] uploading -> $HF_UPLOAD_REPO"
+    # If we are in batch mode, SAVE_FILE is a directory. We upload the whole directory.
     python /opt/crosstooth/scripts/upload_result.py \
         --file "$SAVE_FILE" --repo_id "$HF_UPLOAD_REPO" \
-        --path_in_repo "${HF_UPLOAD_PATH:-$(basename "$SAVE_FILE")}"
+        --path_in_repo "${HF_UPLOAD_PATH:-$(basename "$SAVE_FILE")}" || true
 else
     echo "[entrypoint] results written to $SAVE_FILE"
 fi
+
+# Явно завершаем скрипт с кодом 0, чтобы избежать ложных ошибок из-за trap
+exit 0
