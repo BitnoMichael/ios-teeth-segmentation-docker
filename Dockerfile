@@ -29,10 +29,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     CUDA_HOME=/usr/local/cuda \
+    TORCH_CUDA_ARCH_LIST="${TORCH_CUDA_ARCH_LIST}" \
     MAX_JOBS=4
 
+# ninja-build — ускоряет сборку CUDA-расширений (torch.cuda.is_available()
+# подсказывает переключиться на ninja backend в cpp_extension).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git ca-certificates build-essential \
+        git ca-certificates build-essential ninja-build \
         python3.8 python3.8-dev python3.8-venv python3-pip \
     && rm -rf /var/lib/apt/lists/*
 
@@ -59,7 +62,27 @@ RUN git init point-transformer \
     && test -f lib/pointops/setup.py \
     && test -f lib/pointops/src/pointops_api.cpp
 
-# Build the CUDA extension into a wheel (no build isolation: reuse the torch above)
+# --- Patch pointops for PyTorch >= 1.11 ---------------------------------------
+# PyTorch 1.11 dropped the legacy THC (Torch CUDA) headers, but the pinned
+# pointops still references them.  We rewrite the sources in place:
+#   * remove the `#include <THC/THC.h>` line
+#   * remove the `extern THCState *state;` declaration (state is no longer needed
+#     because we use the ATen stream API instead)
+#   * rename `THCudaCheck`  -> `AT_CUDA_CHECK`
+#   * replace `THCState_getCurrentStream(state)` -> `at::cuda::getCurrentCUDAStream()`
+# After patching we print any remaining THC mentions for diagnostics.
+RUN cd /src/point-transformer/lib/pointops \
+    && find . -type f \( -name "*.cpp" -o -name "*.cu" -o -name "*.h" -o -name "*.cuh" \) -print0 \
+       | xargs -0 sed -i \
+            -e '/#include <THC\/THC\.h>/d' \
+            -e '/extern THCState \*state;/d' \
+            -e 's@THCudaCheck@AT_CUDA_CHECK@g' \
+            -e 's@THCState_getCurrentStream(state)@at::cuda::getCurrentCUDAStream()@g' \
+    && echo ">>> Remaining THC references (should be empty):" \
+    && ( grep -rIn "THC/THC\.h\|THCState \*\|THCudaCheck\|THCState_getCurrentStream" . || true ) \
+    && echo ">>> Patch complete."
+
+# Build the CUDA extension into a wheel (no build isolation: reuse the torch above).
 RUN cd /src/point-transformer/lib/pointops \
     && pip wheel . --no-deps --no-build-isolation --wheel-dir /wheels \
     && ls -l /wheels
