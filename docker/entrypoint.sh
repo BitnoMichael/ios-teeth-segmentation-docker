@@ -155,22 +155,35 @@ predict_one() {
 # The mask itself is always written as PLY because the segmentation is stored
 # as vertex colours, which STL cannot represent.
 tmp_files=()
-cleanup() { [[ ${#tmp_files[@]} -gt 0 ]] && rm -f "${tmp_files[@]}"; }
+cleanup() {
+    # Capture the script's exit status first, before anything can overwrite it.
+    local exit_code=$?
+    # Disarm the trap so cleanup can never run twice / mask the real status.
+    trap - EXIT
+    if [[ ${#tmp_files[@]} -gt 0 ]]; then
+        rm -f -- "${tmp_files[@]}" || true
+    fi
+    exit "$exit_code"
+}
 trap cleanup EXIT
 
+# NB: the result is returned via the PLY_FILE global, NOT via stdout — calling
+# this as $(to_ply ...) ran it in a subshell and the tmp_files+=() update was
+# lost, so the EXIT trap returned 1 and the whole job reported exit code 1.
+PLY_FILE=""
 to_ply() {
     local in_file="$1"
+    PLY_FILE="$in_file"
     if [[ "${in_file##*.}" =~ ^([Ss][Tt][Ll])$ ]]; then
         local tmp
         tmp="$(mktemp --suffix=.ply /tmp/crosstooth_XXXXXX)"
-        tmp_files+=("$tmp")
         python /opt/crosstooth/scripts/stl_to_ply.py "$in_file" "$tmp" >&2
-        echo "$tmp"
-    else
-        echo "$in_file"
+        tmp_files+=("$tmp")
+        PLY_FILE="$tmp"
     fi
 }
 
+FAILED_SCANS=0
 if [[ "$BATCH" -eq 1 ]]; then
     for case_file in "${CASES[@]}"; do
         base="$(basename "$case_file")"; base="${base%.*}"
@@ -180,8 +193,15 @@ if [[ "$BATCH" -eq 1 ]]; then
             continue
         fi
         echo "[entrypoint] -> $(basename "$case_file")"
-        ply_file="$(to_ply "$case_file")"
-        predict_one "$ply_file" "$out" || echo "[entrypoint] FAILED on $case_file" >&2
+        to_ply "$case_file"
+        # A failed scan is counted instead of being silently swallowed: the job
+        # still processes the remaining scans, but it no longer reports success.
+        if predict_one "$PLY_FILE" "$out"; then
+            :
+        else
+            echo "[entrypoint] FAILED on $case_file" >&2
+            FAILED_SCANS=$((FAILED_SCANS + 1))
+        fi
     done
 else
     # single-file mode: transparent STL conversion; the mask is always PLY
@@ -190,16 +210,26 @@ else
         SAVE_FILE="${SAVE_FILE%.stl}.ply"
     fi
     mkdir -p "$(dirname "$SAVE_FILE")"
-    CASE_FILE="$(to_ply "$CASE_FILE")"
-    predict_one "$CASE_FILE" "$SAVE_FILE"
+    to_ply "$CASE_FILE"
+    predict_one "$PLY_FILE" "$SAVE_FILE"
 fi
 
 # Optional: push the result to a Hugging Face dataset repo
 if [[ -n "${HF_UPLOAD_REPO:-}" && -n "${HF_TOKEN:-}" ]]; then
     echo "[entrypoint] uploading -> $HF_UPLOAD_REPO"
+    # If we are in batch mode, SAVE_FILE is a directory. We upload the whole directory.
     python /opt/crosstooth/scripts/upload_result.py \
         --file "$SAVE_FILE" --repo_id "$HF_UPLOAD_REPO" \
-        --path_in_repo "${HF_UPLOAD_PATH:-$(basename "$SAVE_FILE")}"
+        --path_in_repo "${HF_UPLOAD_PATH:-$(basename "$SAVE_FILE")}" || true
 else
     echo "[entrypoint] results written to $SAVE_FILE"
 fi
+
+# The exit status is the single source of truth for HF Jobs: 0 only if every
+# requested scan either produced a mask or already had one.
+if [[ "$FAILED_SCANS" -gt 0 ]]; then
+    echo "[entrypoint] ERROR: $FAILED_SCANS scan(s) failed, see the log above" >&2
+    exit 1
+fi
+echo "[entrypoint] done (exit 0)"
+exit 0
