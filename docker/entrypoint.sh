@@ -25,6 +25,10 @@ CASE_FILE="${CASE:-$DEFAULT_CASE}"
 SAVE_FILE="${SAVE_PATH:-${OUTPUT_DIR:-/data}/pred_mask.ply}"
 CKPT="${CKPT_PATH:-}"
 BACKEND="${POINT_OPS_BACKEND:-cuda}"
+# predict.py only looks at the first --num_points faces of the mesh, so a dense
+# scan (100k+ faces) is seen in one corner and comes back as pure background.
+# Every scan is therefore subsampled to ~16k uniformly spread faces first.
+DECIMATE="${DECIMATE_FACES:-16000}"
 EXTRA_ARGS=()
 BATCH=0
 
@@ -44,10 +48,12 @@ Options:
   --save_path FILE   where the coloured segmentation mask is written
                      (a directory in batch mode)
   --backend cuda|cpu pointops backend (default: cuda)
+  --decimate N       subsample every scan to at most N uniformly spread faces
+                     before inference (default: 16000, 0 = keep the mesh as is)
 
 Environment:
   CASE, SAVE_PATH, OUTPUT_DIR, CKPT_PATH, CKPT_DIR, DATASET_DIR,
-  POINT_OPS_BACKEND, HF_UPLOAD_REPO, HF_TOKEN
+  POINT_OPS_BACKEND, DECIMATE_FACES, HF_UPLOAD_REPO, HF_TOKEN
 EOF
 }
 
@@ -59,6 +65,8 @@ while [[ $# -gt 0 ]]; do
             SAVE_FILE="$2"; shift 2 ;;
         --backend)
             BACKEND="$2"; shift 2 ;;
+        --decimate|--max-faces)
+            DECIMATE="$2"; shift 2 ;;
         --pretrain_model_path|--ckpt|--checkpoint)
             CKPT="$2"; shift 2 ;;
         selftest)
@@ -71,6 +79,11 @@ while [[ $# -gt 0 ]]; do
             EXTRA_ARGS+=("$1"); shift ;;
     esac
 done
+
+if ! [[ "$DECIMATE" =~ ^[0-9]+$ ]]; then
+    echo "[entrypoint] ERROR: --decimate expects a face count, got: $DECIMATE" >&2
+    exit 2
+fi
 
 if [[ "$BACKEND" == "cpu" ]]; then
     # pure-PyTorch fallback, shadows the compiled CUDA extension
@@ -137,6 +150,7 @@ if [[ "$BACKEND" != "cpu" ]]; then
     echo "[entrypoint] gpu     : $(python -c 'import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else "n/a")')"
 fi
 echo "[entrypoint] backend : $BACKEND"
+echo "[entrypoint] decimate: ${DECIMATE} faces max (0 = off)"
 echo "[entrypoint] ckpt    : $CKPT_RESOLVED"
 echo "[entrypoint] dataset : $DATASET_DIR"
 
@@ -173,11 +187,16 @@ trap cleanup EXIT
 PLY_FILE=""
 to_ply() {
     local in_file="$1"
+    local ext="${in_file##*.}"
     PLY_FILE="$in_file"
-    if [[ "${in_file##*.}" =~ ^([Ss][Tt][Ll])$ ]]; then
+    # STL always needs converting to PLY; with --decimate any scan type goes
+    # through the helper so the network sees the whole arch (predict.py only
+    # reads the first --num_points faces of whatever it is given).
+    if [[ "$ext" =~ ^([Ss][Tt][Ll])$ || "$DECIMATE" -gt 0 ]]; then
         local tmp
         tmp="$(mktemp --suffix=.ply /tmp/crosstooth_XXXXXX)"
-        python /opt/crosstooth/scripts/stl_to_ply.py "$in_file" "$tmp" >&2
+        python /opt/crosstooth/scripts/stl_to_ply.py --max-faces "$DECIMATE" \
+            "$in_file" "$tmp" >&2
         tmp_files+=("$tmp")
         PLY_FILE="$tmp"
     fi
