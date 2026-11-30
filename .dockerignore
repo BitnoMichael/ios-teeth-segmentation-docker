@@ -1,0 +1,14 @@
+.git
+.github
+build
+data
+*.md
+!README.md
+.env
+.env.example
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.mypy_cache
+.DS_Store

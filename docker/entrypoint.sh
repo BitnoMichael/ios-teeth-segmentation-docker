@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# Entrypoint of the CrossTooth_CVPR2025 inference image.
+#
+#   docker run --gpus all <image> --case /data/scan.ply --save_path /data/mask.ply
+#   hf jobs run --flavor t4-small <image> -- --case /app/Dataset_900 --save_path /app/checkpoints/masks
+#
+# The checkpoint is taken from the first existing location:
+#   1. --pretrain_model_path / $CKPT_PATH
+#   2. $CKPT_DIR (default /app/checkpoints) — e.g. an HF bucket mounted with
+#      --volume hf://buckets/<user>/<bucket>:/app/checkpoints
+#   3. the copy bundled in the image (/app/models/PTv1/point_best_model.pth)
+#
+# Everything can also be passed through environment variables:
+#   CASE, SAVE_PATH, OUTPUT_DIR, CKPT_PATH, CKPT_DIR, DATASET_DIR,
+#   POINT_OPS_BACKEND, HF_UPLOAD_REPO
+set -euo pipefail
+
+APP_DIR="${APP_DIR:-/app}"
+CKPT_DIR="${CKPT_DIR:-/app/checkpoints}"
+DATASET_DIR="${DATASET_DIR:-/app/Dataset_900}"
+DEFAULT_CASE="${APP_DIR}/YBSESUN6_upper.ply"
+BUNDLED_CKPT="${APP_DIR}/models/PTv1/point_best_model.pth"
+
+CASE_FILE="${CASE:-$DEFAULT_CASE}"
+SAVE_FILE="${SAVE_PATH:-${OUTPUT_DIR:-/data}/pred_mask.ply}"
+CKPT="${CKPT_PATH:-}"
+BACKEND="${POINT_OPS_BACKEND:-cuda}"
+EXTRA_ARGS=()
+BATCH=0
+
+usage() {
+    cat <<'EOF'
+CrossTooth_CVPR2025 — dental model segmentation (inference)
+
+Usage:
+  entrypoint.sh [--case FILE.ply|DIR] [--save_path FILE.ply|DIR] [--backend cuda|cpu]
+  entrypoint.sh <any command> [args...]      # run something else in the image
+  entrypoint.sh selftest                      # check the image
+
+Options:
+  --case FILE        intra-oral scan in PLY format; a directory is processed in
+                     batch mode (every *.ply inside is segmented)
+  --save_path FILE   where the coloured segmentation mask is written
+                     (a directory in batch mode)
+  --backend cuda|cpu pointops backend (default: cuda)
+
+Environment:
+  CASE, SAVE_PATH, OUTPUT_DIR, CKPT_PATH, CKPT_DIR, DATASET_DIR,
+  POINT_OPS_BACKEND, HF_UPLOAD_REPO, HF_TOKEN
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --case)
+            CASE_FILE="$2"; shift 2 ;;
+        --save_path|--out|--output)
+            SAVE_FILE="$2"; shift 2 ;;
+        --backend)
+            BACKEND="$2"; shift 2 ;;
+        --pretrain_model_path|--ckpt|--checkpoint)
+            CKPT="$2"; shift 2 ;;
+        selftest)
+            exec /usr/local/bin/selftest.sh ;;
+        bash|sh|python|python3)
+            exec "$@" ;;
+        --help|-h)
+            usage; exit 0 ;;
+        *)
+            EXTRA_ARGS+=("$1"); shift ;;
+    esac
+done
+
+if [[ "$BACKEND" == "cpu" ]]; then
+    # pure-PyTorch fallback, shadows the compiled CUDA extension
+    export PYTHONPATH="${APP_DIR}/cpu_backend:${PYTHONPATH:-}"
+fi
+
+# --- resolve paths to absolute (the script runs with cwd=$APP_DIR) -------------
+# `realpath -m` normalizes the path even if the target does not exist yet.
+to_abs() { realpath -m -- "$1"; }
+
+CASE_FILE="$(to_abs "$CASE_FILE")"
+SAVE_FILE="$(to_abs "$SAVE_FILE")"
+[[ -n "$CKPT" ]] && CKPT="$(to_abs "$CKPT")"
+
+# --- resolve the checkpoint ----------------------------------------------------
+resolve_checkpoint() {
+    if [[ -n "$CKPT" && -f "$CKPT" ]]; then
+        echo "$CKPT"; return 0
+    fi
+    if [[ -n "$CKPT" ]]; then
+        echo "[entrypoint] ERROR: checkpoint not found: $CKPT" >&2
+        return 1
+    fi
+    # an HF bucket / dataset mount with the weights
+    if [[ -d "$CKPT_DIR" ]]; then
+        local found
+        found="$(find "$CKPT_DIR" -maxdepth 3 -type f \( -name '*.pth' -o -name '*.pt' -o -name '*.ckpt' \) 2>/dev/null | sort | head -1)"
+        if [[ -n "$found" ]]; then
+            echo "$found"; return 0
+        fi
+    fi
+    if [[ -f "$BUNDLED_CKPT" ]]; then
+        echo "$BUNDLED_CKPT"; return 0
+    fi
+    echo "[entrypoint] ERROR: no checkpoint found (looked at \$CKPT_PATH, $CKPT_DIR, $BUNDLED_CKPT)" >&2
+    return 1
+}
+
+CKPT_RESOLVED="$(resolve_checkpoint)"
+export CKPT_PATH="$CKPT_RESOLVED"
+export DATASET_DIR OUTPUT_DIR="${OUTPUT_DIR:-}"
+
+# --- input ---------------------------------------------------------------------
+if [[ -d "$CASE_FILE" ]]; then
+    BATCH=1
+    SAVE_FILE="${SAVE_FILE%/}"
+    [[ "$SAVE_FILE" == *.ply ]] && SAVE_FILE="$(dirname "$SAVE_FILE")"
+    mkdir -p "$SAVE_FILE"
+    mapfile -t CASES < <(find "$CASE_FILE" -type f -name '*.ply' | sort)
+    if [[ ${#CASES[@]} -eq 0 ]]; then
+        echo "[entrypoint] ERROR: no .ply files found in $CASE_FILE" >&2
+        exit 1
+    fi
+    echo "[entrypoint] batch mode: ${#CASES[@]} scan(s) in $CASE_FILE -> $SAVE_FILE"
+else
+    CASES=("$CASE_FILE")
+    mkdir -p "$(dirname "$SAVE_FILE")"
+fi
+
+echo "[entrypoint] python  : $(python -V 2>&1)"
+echo "[entrypoint] torch   : $(python -c 'import torch; print(torch.__version__)')"
+echo "[entrypoint] cuda    : $(python -c 'import torch; print(torch.cuda.is_available())')"
+if [[ "$BACKEND" != "cpu" ]]; then
+    echo "[entrypoint] gpu     : $(python -c 'import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else "n/a")')"
+fi
+echo "[entrypoint] backend : $BACKEND"
+echo "[entrypoint] ckpt    : $CKPT_RESOLVED"
+echo "[entrypoint] dataset : $DATASET_DIR"
+
+cd "$APP_DIR"
+
+predict_one() {
+    local case_file="$1" save_file="$2"
+    python "${APP_DIR}/predict.py" \
+        --case "$case_file" \
+        --save_path "$save_file" \
+        --pretrain_model_path "$CKPT_RESOLVED" \
+        ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}
+}
+
+if [[ $BATCH -eq 1 ]]; then
+    for case_file in "${CASES[@]}"; do
+        base="$(basename "${case_file%.ply}")"
+        out="${SAVE_FILE}/${base}_mask.ply"
+        if [[ -s "$out" ]]; then
+            echo "[entrypoint] skip (exists): $out"
+            continue
+        fi
+        echo "[entrypoint] -> $(basename "$case_file")"
+        predict_one "$case_file" "$out" || echo "[entrypoint] FAILED on $case_file" >&2
+    done
+else
+    predict_one "$CASE_FILE" "$SAVE_FILE"
+fi
+
+# Optional: push the result to a Hugging Face dataset repo
+if [[ -n "${HF_UPLOAD_REPO:-}" && -n "${HF_TOKEN:-}" ]]; then
+    echo "[entrypoint] uploading -> $HF_UPLOAD_REPO"
+    python /opt/crosstooth/scripts/upload_result.py \
+        --file "$SAVE_FILE" --repo_id "$HF_UPLOAD_REPO" \
+        --path_in_repo "${HF_UPLOAD_PATH:-$(basename "$SAVE_FILE")}"
+else
+    echo "[entrypoint] results written to $SAVE_FILE"
+fi
