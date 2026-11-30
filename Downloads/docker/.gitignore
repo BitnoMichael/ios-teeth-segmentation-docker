@@ -1,0 +1,16 @@
+# local build artifacts
+build/
+data/
+*.ply
+*.obj
+*.pth
+
+# secrets
+.env
+.env.secrets
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/

@@ -1,0 +1,29 @@
+# Inference-only dependencies for CrossTooth_CVPR2025.
+#
+# torch / torchvision are installed separately (see Dockerfile) because they come
+# from the PyTorch cu117 index, and the whole point of this file is to stay small:
+# the training extras of the upstream requirements.txt (spconv, flash-attn,
+# torch-points3d, open3d, pymeshlab, wandb, ...) are NOT needed for predict.py.
+#
+# numpy is pinned to the last 1.x release with cp38 wheels that stays compatible
+# with both torch 1.13 and the VTK 9.2 binaries.
+
+numpy==1.23.5
+einops==0.6.1
+
+# Pinned on purpose: typing-extensions >= 4.16 ships metadata whose Name field
+# ("typing_extensions") contradicts the canonical project name, and pip then
+# refuses to install it ("has inconsistent Name") — which breaks the whole
+# `pip install torch==1.13.1+cu117` step.
+typing-extensions==4.12.2
+
+# Mesh IO used by dataset/data.py (vedo.load, mesh.normals(cells=True))
+vedo==2023.4.4
+vtk==9.2.6
+
+# Optional: lets the job push the produced mask to a Hub dataset repo
+huggingface_hub==0.25.2
+
+# STL -> PLY conversion of input scans (scripts/stl_to_ply.py)
+# pinned to the last 4.x line that still ships cp38 wheels
+trimesh==4.4.9
