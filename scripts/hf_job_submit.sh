@@ -22,7 +22,6 @@
 #   FLAVOR          job hardware (default: t4-small)
 #   TIMEOUT         max job duration (default: 2h)
 #   DECIMATE_FACES  faces after quadric decimation (default: 16000 = model budget)
-#   MASK_REPROJECT  1 = project the mask back onto the original scan (default: 1)
 #   OUT_DIR         local directory for the downloaded masks (default: ./masks)
 #   WAIT            1 = wait for the job and download the masks (default: 1)
 set -euo pipefail
@@ -53,7 +52,6 @@ IMAGE="${IMAGE:-ghcr.io/bitnomichael/${IMAGE_NAME}:${IMAGE_TAG}}"
 FLAVOR="${FLAVOR:-t4-small}"
 TIMEOUT="${TIMEOUT:-2h}"
 DECIMATE_FACES="${DECIMATE_FACES:-16000}"
-MASK_REPROJECT="${MASK_REPROJECT:-1}"
 OUT_DIR="${OUT_DIR:-./masks}"
 WAIT="${WAIT:-1}"
 
@@ -93,7 +91,6 @@ JOB_ARGS=(
     --secrets HF_TOKEN
     -v "${BUCKET_URI}:/data"
     -e "DECIMATE_FACES=${DECIMATE_FACES}"
-    -e "MASK_REPROJECT=${MASK_REPROJECT}"
     "$IMAGE" -- "$ENTRYPOINT" --case /data/in --save_path /data/out
 )
 

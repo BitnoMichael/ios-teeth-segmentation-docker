@@ -176,7 +176,7 @@ WAIT=0 ./scripts/hf_job_submit.sh scan.stl                     # только з
 ```
 
 Настройки — переменными окружения: `HF_BUCKET`, `HF_NAMESPACE`, `IMAGE`,
-`FLAVOR`, `TIMEOUT`, `DECIMATE_FACES`, `MASK_REPROJECT`, `OUT_DIR`, `WAIT`.
+`FLAVOR`, `TIMEOUT`, `DECIMATE_FACES`, `OUT_DIR`, `WAIT`.
 Повторный запуск идемпотентен: уже готовые маски в бакете образ пропускает
 (`skip (exists)`), так что прерванную пачку можно просто перезапустить.
 
@@ -236,7 +236,6 @@ scripts/fetch_sources.sh         скачать зафиксированные �
 scripts/patch_model.py           единичный патч upstream (device-aware offset)
 scripts/hf_job_run.sh            запуск HF Job (низкоуровневый)
 scripts/hf_job_submit.sh         сканы -> бакет -> job -> маски (весь цикл)
-scripts/reproject_mask.py        маска с упрощённого меша -> на исходный скан
 scripts/upload_result.py         выгрузка маски в датасет-репозиторий Hub
 tests/smoke_test.sh              end-to-end тест без Docker (CPU-фолбэк)
 tests/compare_masks.py           сверка маски с эталоном из репозитория модели
@@ -270,7 +269,7 @@ hf jobs run --flavor t4-small --timeout 30h --secrets HF_TOKEN \
   --case /app/Dataset_900 --save_path /app/checkpoints/masks
 ```
 
-## Децимация: 16 000 граней и обратное проецирование маски
+## Децимация: 16 000 граней
 
 `predict.py` строит по одной точке на **грань** и берёт только первые
 `--num_points` (16 000) строк сетки: `ToothData.__getitem__` перемешивает
@@ -291,11 +290,16 @@ hf jobs run --flavor t4-small --timeout 30h --secrets HF_TOKEN \
 отклонением от исходной поверхности (`scripts/stl_to_ply.py --decimate`).
 
 Так как маска предсказывается на упрощённом меше, её вершины — **не** вершины
-исходного скана. `scripts/reproject_mask.py` переносит цвета граней обратно:
-строит KD-дерево по центрам 16 000 граней маски и красит каждую грань
-исходного скана цветом ближайшей размеченной грани. На выходе — PLY с
-вершинами и гранями **исходного** скана и цветами по граням (тот формат,
-который ждут вьюеры, в том числе WL3dViewer: матчинг вершин по позиции).
+исходного скана. Поэтому маска пишется прямо на том меше, который видела
+сеть: `element face` — те же 16 000 граней, цвет грани = класс зуба.
+Переноса разметки на плотный скан больше нет (раньше это делал
+`reproject_mask.py`: KD-дерево по центрам граней) — границы классов остаются
+ровно там, где их провела сеть, и не размазываются на 233k граней.
+
+Контуры из такой маски строит вьюер (WL3dViewer): граница класса берётся на
+самом 16k-меше и проецируется на поверхность исходного скана — каждая точка
+контура заменяется ближайшей точкой треугольника скана. В итоге контур лежит
+на зубах с точностью скана, хотя построен по упрощённому мешу.
 
 Проверено на реальном скане (нижняя челюсть, 233 406 граней):
 
@@ -304,14 +308,10 @@ hf jobs run --flavor t4-small --timeout 30h --secrets HF_TOKEN \
 [stl_to_ply] decimate pass 1: 233406 -> 15999 faces
 [stl_to_ply] decimated -> 8137 vertices, 15995 faces
 [stl_to_ply] wrote ... in 2.4s
-[reproject] mask faces: 16000 (17 colours)
-[reproject] scan faces: 233406 (distance to the nearest labelled mask face: mean 0.213 mm, max 1.282 mm)
 ```
 
-Отключить проецирование (оставить маску на упрощённом меше) — `--no-reproject`
-или `MASK_REPROJECT=0`; отключить децимацию — `--decimate 0`. Старое поведение
-(случайная выборка граней) осталось только для отладки:
-`stl_to_ply.py --method random`.
+Отключить децимацию — `--decimate 0`. Старое поведение (случайная выборка
+граней) осталось только для отладки: `stl_to_ply.py --method random`.
 
 ## Что изменено относительно upstream
 

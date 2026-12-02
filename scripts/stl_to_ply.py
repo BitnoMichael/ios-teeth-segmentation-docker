@@ -90,9 +90,9 @@ def quadric_decimate(mesh: trimesh.Trimesh, target_faces: int, log=print) -> tri
 
     The simplifier is run repeatedly while it overshoots, so the result really
     fits into the network budget.  The returned mesh keeps the original vertex
-    positions where they survived the collapse — this is what allows the
-    predicted mask to be projected back onto the dense scan later
-    (scripts/reproject_mask.py).
+    positions where they survived the collapse, so the predicted mask stays on
+    the same surface even though its vertices are not the scan's — the viewer
+    projects the contours back onto the dense scan.
     """
     try:
         import fast_simplification  # noqa: F401
