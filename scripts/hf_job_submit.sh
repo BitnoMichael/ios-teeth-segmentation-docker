@@ -31,6 +31,11 @@ cd "$(dirname "$0")/.."
 # shellcheck disable=SC1091
 source configs/versions.env
 
+# Git Bash on Windows rewrites arguments that look like POSIX paths
+# (/data/in -> C:/Program Files/Git/data/in), which corrupts the container
+# command. The variable is ignored on Linux/macOS.
+export MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:-*}"
+
 if [[ $# -eq 0 ]]; then
     echo "usage: $0 scan1.stl [scan2.stl ...]" >&2
     exit 2
@@ -75,6 +80,11 @@ done
 
 # 3. Submit. --case /data/in (a directory) puts the image in batch mode, so a
 #    single scan and a whole folder behave the same way.
+#
+#    The entrypoint is named explicitly: HF Jobs runs the given command as the
+#    container's exec (it does not prepend the image ENTRYPOINT), so leading
+#    with `--case` fails with `exec: "--case": executable file not found`.
+ENTRYPOINT=/usr/local/bin/entrypoint.sh
 JOB_ARGS=(
     jobs run --detach
     --name "crosstooth-$(date +%s)"
@@ -84,7 +94,7 @@ JOB_ARGS=(
     -v "${BUCKET_URI}:/data"
     -e "DECIMATE_FACES=${DECIMATE_FACES}"
     -e "MASK_REPROJECT=${MASK_REPROJECT}"
-    "$IMAGE" -- --case /data/in --save_path /data/out
+    "$IMAGE" -- "$ENTRYPOINT" --case /data/in --save_path /data/out
 )
 
 echo ">> submitting job"

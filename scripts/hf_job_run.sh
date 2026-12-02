@@ -12,6 +12,11 @@ cd "$(dirname "$0")/.."
 # shellcheck disable=SC1091
 source configs/versions.env
 
+# Git Bash on Windows rewrites arguments that look like POSIX paths
+# (/data/scan.ply -> C:/Program Files/Git/data/scan.ply), which corrupts the
+# container command. The variable is ignored on Linux/macOS.
+export MSYS2_ARG_CONV_EXCL="${MSYS2_ARG_CONV_EXCL:-*}"
+
 FLAVOR="${FLAVOR:-t4-small}"
 TIMEOUT="${TIMEOUT:-30m}"
 NAMESPACE="${DOCKERHUB_USERNAME:?set DOCKERHUB_USERNAME (Docker Hub namespace)}"
@@ -20,7 +25,9 @@ IMAGE="${NAMESPACE}/${IMAGE_NAME}:${IMAGE_TAG}"
 CASE_FILE="${1:-}"
 SAVE_FILE="${2:-/data/pred_mask.ply}"
 
-CMD=(--case "${CASE_FILE}" --save_path "${SAVE_FILE}")
+# HF Jobs runs the given command as the container exec and ignores the image
+# ENTRYPOINT, so the entrypoint has to be named explicitly.
+CMD=(/usr/local/bin/entrypoint.sh --case "${CASE_FILE}" --save_path "${SAVE_FILE}")
 
 echo ">> image  : ${IMAGE}"
 echo ">> flavor : ${FLAVOR}"
