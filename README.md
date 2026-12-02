@@ -156,7 +156,31 @@ DOCKERHUB_USERNAME=<user> ./scripts/hf_job_run.sh t4-small
 (`--volume hf://buckets/<user>/<bucket>:/app/checkpoints`), либо пусть образ сам
 зальёт маску в датасет-репозиторий (переменные `HF_UPLOAD_REPO` и `HF_TOKEN`).
 
-### 4. Проверка образа
+### 4. Один скрипт: сканы → job → маски
+
+`scripts/hf_job_submit.sh` делает весь цикл сам: создаёт HF-бакет, заливает в него
+сканы, запускает job с этим бакетом, смонтированным в `/data`, ждёт завершения
+и складывает маски локально.
+
+```bash
+./scripts/hf_job_submit.sh scan_upper.stl scan_lower.stl       # t4-small, ./masks
+FLAVOR=a10g-small OUT_DIR=./masks ./scripts/hf_job_submit.sh scans/*.stl
+WAIT=0 ./scripts/hf_job_submit.sh scan.stl                     # только запустить
+```
+
+Внутри контейнера это выглядит так:
+
+```
+/data/in/<scan>.stl   -> децимация до 16k граней -> predict.py
+/data/out/<scan>_mask.ply   (маска на вершинах исходного скана)
+```
+
+Настройки — переменными окружения: `HF_BUCKET`, `HF_NAMESPACE`, `IMAGE`,
+`FLAVOR`, `TIMEOUT`, `DECIMATE_FACES`, `MASK_REPROJECT`, `OUT_DIR`, `WAIT`.
+Повторный запуск идемпотентен: уже готовые маски в бакете образ пропускает
+(`skip (exists)`), так что прерванную пачку можно просто перезапустить.
+
+### 5. Проверка образа
 
 ```bash
 docker run --gpus all docker.io/<user>/crosstooth-cvpr2025:latest selftest
@@ -210,7 +234,9 @@ scripts/build_local.sh           локальная сборка
 scripts/run_local.sh             локальный запуск
 scripts/fetch_sources.sh         скачать зафиксированные исходники в ./build
 scripts/patch_model.py           единичный патч upstream (device-aware offset)
-scripts/hf_job_run.sh            запуск HF Job
+scripts/hf_job_run.sh            запуск HF Job (низкоуровневый)
+scripts/hf_job_submit.sh         сканы -> бакет -> job -> маски (весь цикл)
+scripts/reproject_mask.py        маска с упрощённого меша -> на исходный скан
 scripts/upload_result.py         выгрузка маски в датасет-репозиторий Hub
 tests/smoke_test.sh              end-to-end тест без Docker (CPU-фолбэк)
 tests/compare_masks.py           сверка маски с эталоном из репозитория модели
@@ -243,6 +269,49 @@ hf jobs run --flavor t4-small --timeout 30h --secrets HF_TOKEN \
   ghcr.io/<owner>/crosstooth-cvpr2025:latest \
   --case /app/Dataset_900 --save_path /app/checkpoints/masks
 ```
+
+## Децимация: 16 000 граней и обратное проецирование маски
+
+`predict.py` строит по одной точке на **грань** и берёт только первые
+`--num_points` (16 000) строк сетки: `ToothData.__getitem__` перемешивает
+`np.arange(num_points)`, то есть случайный порядок первых 16 000 граней файла.
+Поэтому реальный скан на 200–400k граней нельзя подавать как есть — сеть видит
+угол модели, а всё остальное возвращается фоном (класс 0). 16 000 — это
+**жёсткий потолок** сети: больше граней молча игнорируется, меньше —
+добивается нулями.
+
+Раньше скан приводился к 16 000 граней **случайной выборкой граней**. Такие
+грани не образуют поверхность: сеть видит дырки и изолированные треугольники,
+соседние грани одного зуба получают разные классы, и маска получается
+«крапчатой» — ровно то, из-за чего контуры зубов рвались и расползались.
+
+Теперь используется **квадрическая децимация** (edge collapse с
+квадрической метрикой, `fast_simplification`): получается настоящий меш на
+16k граней — связный, равномерный по размеру треугольников, с минимальным
+отклонением от исходной поверхности (`scripts/stl_to_ply.py --decimate`).
+
+Так как маска предсказывается на упрощённом меше, её вершины — **не** вершины
+исходного скана. `scripts/reproject_mask.py` переносит цвета граней обратно:
+строит KD-дерево по центрам 16 000 граней маски и красит каждую грань
+исходного скана цветом ближайшей размеченной грани. На выходе — PLY с
+вершинами и гранями **исходного** скана и цветами по граням (тот формат,
+который ждут вьюеры, в том числе WL3dViewer: матчинг вершин по позиции).
+
+Проверено на реальном скане (нижняя челюсть, 233 406 граней):
+
+```
+[stl_to_ply] 118447 vertices, 233406 faces
+[stl_to_ply] decimate pass 1: 233406 -> 15999 faces
+[stl_to_ply] decimated -> 8137 vertices, 15995 faces
+[stl_to_ply] wrote ... in 2.4s
+[reproject] mask faces: 16000 (17 colours)
+[reproject] scan faces: 233406 (distance to the nearest labelled mask face: mean 0.213 mm, max 1.282 mm)
+```
+
+Отключить проецирование (оставить маску на упрощённом меше) — `--no-reproject`
+или `MASK_REPROJECT=0`; отключить децимацию — `--decimate 0`. Старое поведение
+(случайная выборка граней) осталось только для отладки:
+`stl_to_ply.py --method random`.
 
 ## Что изменено относительно upstream
 

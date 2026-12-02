@@ -27,3 +27,12 @@ huggingface_hub==0.25.2
 # STL -> PLY conversion of input scans (scripts/stl_to_ply.py)
 # pinned to the last 4.x line that still ships cp38 wheels
 trimesh==4.4.9
+
+# Quadric (edge-collapse) decimation of the scan down to the 16k faces the
+# network consumes. 0.1.7 is the last release with a cp38 manylinux wheel;
+# 0.2.x needs Python 3.9.
+fast_simplification==0.1.7
+
+# Needed by scripts/reproject_mask.py (cKDTree over the mask face centroids).
+# 1.10.1 is the last 1.10 line with cp38 wheels, and it accepts numpy 1.23.5.
+scipy==1.10.1

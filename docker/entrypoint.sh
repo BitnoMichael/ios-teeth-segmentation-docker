@@ -25,10 +25,14 @@ CASE_FILE="${CASE:-$DEFAULT_CASE}"
 SAVE_FILE="${SAVE_PATH:-${OUTPUT_DIR:-/data}/pred_mask.ply}"
 CKPT="${CKPT_PATH:-}"
 BACKEND="${POINT_OPS_BACKEND:-cuda}"
-# predict.py only looks at the first --num_points faces of the mesh, so a dense
-# scan (100k+ faces) is seen in one corner and comes back as pure background.
-# Every scan is therefore subsampled to ~16k uniformly spread faces first.
+# predict.py builds one point per face and only uses the first --num_points of
+# them, so a dense scan (100k+ faces) is seen in one corner and comes back as
+# pure background.  Every scan is therefore decimated (quadric edge collapse)
+# down to 16k faces — the hard ceiling of the network — before inference.
 DECIMATE="${DECIMATE_FACES:-16000}"
+# The mask is predicted on the decimated mesh; project it back onto the dense
+# scan so its vertices are the scan's vertices (what viewers expect).
+REPROJECT="${MASK_REPROJECT:-1}"
 EXTRA_ARGS=()
 BATCH=0
 
@@ -48,12 +52,15 @@ Options:
   --save_path FILE   where the coloured segmentation mask is written
                      (a directory in batch mode)
   --backend cuda|cpu pointops backend (default: cuda)
-  --decimate N       subsample every scan to at most N uniformly spread faces
-                     before inference (default: 16000, 0 = keep the mesh as is)
+  --decimate N       decimate every scan to at most N faces (quadric edge
+                     collapse) before inference; 16000 = predict.py --num_points,
+                     the most the network consumes (default: 16000, 0 = off)
+  --no-reproject     write the mask on the decimated mesh instead of projecting
+                     it back onto the original scan (debugging)
 
 Environment:
   CASE, SAVE_PATH, OUTPUT_DIR, CKPT_PATH, CKPT_DIR, DATASET_DIR,
-  POINT_OPS_BACKEND, DECIMATE_FACES, HF_UPLOAD_REPO, HF_TOKEN
+  POINT_OPS_BACKEND, DECIMATE_FACES, MASK_REPROJECT, HF_UPLOAD_REPO, HF_TOKEN
 EOF
 }
 
@@ -67,6 +74,8 @@ while [[ $# -gt 0 ]]; do
             BACKEND="$2"; shift 2 ;;
         --decimate|--max-faces)
             DECIMATE="$2"; shift 2 ;;
+        --no-reproject|--no_reproject)
+            REPROJECT=0; shift ;;
         --pretrain_model_path|--ckpt|--checkpoint)
             CKPT="$2"; shift 2 ;;
         selftest)
@@ -150,7 +159,8 @@ if [[ "$BACKEND" != "cpu" ]]; then
     echo "[entrypoint] gpu     : $(python -c 'import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else "n/a")')"
 fi
 echo "[entrypoint] backend : $BACKEND"
-echo "[entrypoint] decimate: ${DECIMATE} faces max (0 = off)"
+echo "[entrypoint] decimate: ${DECIMATE} faces max (0 = off, quadric)"
+echo "[entrypoint] mask    : reproject=${REPROJECT} (1 = onto the original scan)"
 echo "[entrypoint] ckpt    : $CKPT_RESOLVED"
 echo "[entrypoint] dataset : $DATASET_DIR"
 
@@ -167,7 +177,11 @@ predict_one() {
 
 # STL inputs are converted to a temp PLY first (see scripts/stl_to_ply.py).
 # The mask itself is always written as PLY because the segmentation is stored
-# as vertex colours, which STL cannot represent.
+# as vertex/face colours, which STL cannot represent.
+#
+# With --decimate the flow is: scan -> decimated PLY -> predict.py -> raw mask on
+# the decimated mesh -> scripts/reproject_mask.py -> mask on the original scan
+# (same vertices as the input, per-face colours).
 tmp_files=()
 cleanup() {
     # Capture the script's exit status first, before anything can overwrite it.
@@ -185,21 +199,40 @@ trap cleanup EXIT
 # this as $(to_ply ...) ran it in a subshell and the tmp_files+=() update was
 # lost, so the EXIT trap returned 1 and the whole job reported exit code 1.
 PLY_FILE=""
+ORIG_FILE=""
 to_ply() {
     local in_file="$1"
     local ext="${in_file##*.}"
     PLY_FILE="$in_file"
+    ORIG_FILE="$in_file"
     # STL always needs converting to PLY; with --decimate any scan type goes
-    # through the helper so the network sees the whole arch (predict.py only
-    # reads the first --num_points faces of whatever it is given).
+    # through the helper so the network sees the whole arch at 16k faces
+    # (predict.py only reads the first --num_points faces of whatever it gets).
     if [[ "$ext" =~ ^([Ss][Tt][Ll])$ || "$DECIMATE" -gt 0 ]]; then
         local tmp
         tmp="$(mktemp --suffix=.ply /tmp/crosstooth_XXXXXX)"
-        python /opt/crosstooth/scripts/stl_to_ply.py --max-faces "$DECIMATE" \
+        python /opt/crosstooth/scripts/stl_to_ply.py --decimate "$DECIMATE" \
             "$in_file" "$tmp" >&2
         tmp_files+=("$tmp")
         PLY_FILE="$tmp"
     fi
+}
+
+# Segment one scan and write its mask to $2.  Returns non-zero on failure.
+segment_one() {
+    local case_file="$1" out_file="$2"
+    to_ply "$case_file"
+    if [[ "$REPROJECT" == "1" && "$DECIMATE" -gt 0 ]]; then
+        local raw
+        raw="$(mktemp --suffix=.ply /tmp/crosstooth_mask_XXXXXX)"
+        tmp_files+=("$raw")
+        predict_one "$PLY_FILE" "$raw" || return 1
+        python /opt/crosstooth/scripts/reproject_mask.py \
+            --scan "$ORIG_FILE" --mask "$raw" --out "$out_file" || return 1
+    else
+        predict_one "$PLY_FILE" "$out_file" || return 1
+    fi
+    return 0
 }
 
 FAILED_SCANS=0
@@ -212,10 +245,9 @@ if [[ "$BATCH" -eq 1 ]]; then
             continue
         fi
         echo "[entrypoint] -> $(basename "$case_file")"
-        to_ply "$case_file"
         # A failed scan is counted instead of being silently swallowed: the job
         # still processes the remaining scans, but it no longer reports success.
-        if predict_one "$PLY_FILE" "$out"; then
+        if segment_one "$case_file" "$out"; then
             :
         else
             echo "[entrypoint] FAILED on $case_file" >&2
@@ -229,8 +261,7 @@ else
         SAVE_FILE="${SAVE_FILE%.stl}.ply"
     fi
     mkdir -p "$(dirname "$SAVE_FILE")"
-    to_ply "$CASE_FILE"
-    predict_one "$PLY_FILE" "$SAVE_FILE"
+    segment_one "$CASE_FILE" "$SAVE_FILE"
 fi
 
 # Optional: push the result to a Hugging Face dataset repo
